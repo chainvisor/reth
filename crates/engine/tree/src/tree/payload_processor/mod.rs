@@ -382,7 +382,8 @@ where
                 updates: hashed_update_stream,
             }
         } else if self.disable_transaction_prewarming ||
-            env.transaction_count < SMALL_BLOCK_TX_THRESHOLD
+            (env.transaction_count < SMALL_BLOCK_TX_THRESHOLD &&
+                env.gas_used < heavy_prewarm::HEAVY_TX_GAS)
         {
             PrewarmMode::Skipped
         } else {
