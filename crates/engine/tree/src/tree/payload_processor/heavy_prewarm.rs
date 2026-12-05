@@ -16,7 +16,7 @@ use super::{
     prewarm::{PrewarmCacheTask, PrewarmContext},
     StateRootHintStream,
 };
-use alloy_consensus::constants::KECCAK_EMPTY;
+use alloy_consensus::{constants::KECCAK_EMPTY, transaction::Transaction as _};
 use alloy_primitives::{map::HashSet, Address, Bytes, StorageKey, B256, U256};
 use reth_evm::{execute::ExecutableTxFor, ConfigureEvm, Evm, RecoveredTx};
 use reth_execution_cache::{ExecutionCache, TxPoolPrewarmCacheSnapshot};
@@ -42,11 +42,21 @@ use std::{
 use tracing::trace;
 
 /// Minimum gas limit for a transaction to use parallel dry-pass prewarming.
-pub(crate) const HEAVY_TX_GAS: u64 = 1_000_000;
+///
+/// Base system deposit transactions carry a 1 Mgas limit (`L1Block` + `0x4200...0030`), and dense
+/// blocks carry 10-40 ordinary 1-2 Mgas transactions. Starting at 2 Mgas excludes those trivial
+/// system and normal calls while catching 100% of multi-million-gas batch stallers (observed
+/// live Base slow blocks ≥ 500 ms all had `max_tx_gas >= 2.17 Mgas`, with the main `Multicall3`
+/// burst at 11.8-14.7 Mgas).
+pub(crate) const HEAVY_TX_GAS: u64 = 2_000_000;
 /// Maximum heavy transactions parallel-prewarmed per block.
-pub(crate) const HEAVY_MAX_TXS: usize = 4;
+///
+/// Dense Base burst blocks carry up to ~16 transactions ≥ 2 Mgas (e.g. block 66,332,870 with
+/// 87 txs total and a 13.8 Mgas `Multicall3` at index 45). Capping at 24 avoids starving late
+/// multi-million-gas transactions in arrival order while [`HEAVY_MAX_KEYS`] bounds total I/O.
+pub(crate) const HEAVY_MAX_TXS: usize = 24;
 /// Maximum total cold keys dispatched to MDBX per block across all dry-pass rounds.
-const HEAVY_MAX_KEYS: usize = 4_096;
+const HEAVY_MAX_KEYS: usize = 8_192;
 /// Maximum dry-pass + parallel-warm rounds per batch of heavy transactions.
 const HEAVY_ROUNDS: usize = 12;
 /// Maximum cold-tainted sub-frame reverts rewritten per dry-pass transaction.
@@ -297,6 +307,14 @@ impl Drop for PoolBlockGuard<'_> {
     }
 }
 
+/// Sorts heavy transactions heaviest-first so a late 14 Mgas `Multicall3` always claims dry-pass
+/// and key-budget priority ahead of earlier 2-4 Mgas transactions in the same block.
+fn sort_heaviest_first<N: NodePrimitives, Tx: RecoveredTx<N::SignedTx>>(batch: &mut [(usize, Tx)]) {
+    batch.sort_by(|a, b| {
+        b.1.tx().gas_limit().cmp(&a.1.tx().gas_limit()).then_with(|| a.0.cmp(&b.0))
+    });
+}
+
 /// Runs cache-only dry-pass discovery and `QD=32` parallel MDBX warming for heavy transactions
 /// arriving on `heavy_rx`, then runs the normal prewarm worker on each warm transaction so
 /// state-root hints stay populated.
@@ -351,6 +369,7 @@ pub(crate) fn prewarm_heavy_txs<N, P, Evm, Tx>(
         while let Ok(item) = heavy_rx.try_recv() {
             pending_batch.push(item);
         }
+        sort_heaviest_first::<N, Tx>(&mut pending_batch);
 
         let mut prev_keys: HashSet<u64> = HashSet::default();
         for round in 0..HEAVY_ROUNDS {
@@ -360,8 +379,14 @@ pub(crate) fn prewarm_heavy_txs<N, P, Evm, Tx>(
             }
 
             // Pick up any additional heavy txs that arrived during the previous flush.
+            let mut newly_arrived = false;
             while let Ok(item) = heavy_rx.try_recv() {
                 pending_batch.push(item);
+                newly_arrived = true;
+            }
+            if newly_arrived {
+                sort_heaviest_first::<N, Tx>(&mut pending_batch);
+                prev_keys.clear();
             }
 
             let executed = ctx.executed_tx_index.load(Ordering::Relaxed);
@@ -789,5 +814,40 @@ mod tests {
         let res = evm.transact(tx).unwrap().result;
         assert!(res.is_success(), "real execution on warmed ExecutionCache must succeed");
         assert!(missed.is_empty(), "real execution must hit 0 cold misses after parallel prewarm");
+    }
+
+    #[test]
+    fn heavy_threshold_skips_system_deposits_and_prioritizes_heaviest_tx() {
+        use alloy_consensus::{Signed, TxEip1559};
+        use alloy_primitives::Signature;
+        use reth_ethereum_primitives::{EthPrimitives, TransactionSigned};
+        use reth_primitives_traits::Recovered;
+
+        let make_tx = |gas_limit: u64, nonce: u64| {
+            let tx = TxEip1559 { gas_limit, nonce, ..Default::default() };
+            let sig = Signature::new(U256::from(1), U256::from(2), false);
+            let env = TransactionSigned::Eip1559(Signed::new_unchecked(tx, sig, B256::ZERO));
+            Recovered::new_unchecked(env, Address::ZERO)
+        };
+
+        // Base's two 1 Mgas system deposits must stay below HEAVY_TX_GAS.
+        assert!(1_000_000 < HEAVY_TX_GAS);
+        assert!(2_000_000 >= HEAVY_TX_GAS);
+        // Must comfortably fit dense burst blocks (observed up to 16 txs >= 2 Mgas).
+        assert!(HEAVY_MAX_TXS >= 16);
+
+        let mut batch = vec![
+            (14usize, make_tx(2_000_000, 1)),
+            (22usize, make_tx(4_000_000, 2)),
+            (45usize, make_tx(13_801_021, 3)),
+            (59usize, make_tx(4_000_000, 4)),
+        ];
+        sort_heaviest_first::<EthPrimitives, _>(&mut batch);
+        let order: Vec<(usize, u64)> =
+            batch.iter().map(|(i, tx)| (*i, tx.tx().gas_limit())).collect();
+        assert_eq!(
+            order,
+            vec![(45, 13_801_021), (22, 4_000_000), (59, 4_000_000), (14, 2_000_000)]
+        );
     }
 }
