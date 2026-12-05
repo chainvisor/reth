@@ -11,13 +11,17 @@
 //! 2. Prewarming tasks execute transactions in parallel using shared caches
 //! 3. When actual block execution happens, it benefits from the warmed cache
 
-use super::{bal_prewarm_pool::BalPrewarmPool, StateRootHintStream, StateRootUpdateStream};
+use super::{
+    bal_prewarm_pool::BalPrewarmPool,
+    heavy_prewarm::{self, HEAVY_MAX_TXS, HEAVY_TX_GAS},
+    StateRootHintStream, StateRootUpdateStream,
+};
 use crate::tree::{
     precompile_cache::{CachedPrecompile, PrecompileCacheMap},
     CachedStateCacheMetrics, CachedStateMetrics, CachedStateProvider, ExecutionEnv,
     PayloadExecutionCache, SavedCache, StateProviderBuilder,
 };
-use alloy_consensus::transaction::TxHashRef;
+use alloy_consensus::transaction::{Transaction as _, TxHashRef};
 use alloy_eip7928::bal::DecodedBal;
 use alloy_eips::eip4895::Withdrawal;
 use alloy_primitives::{keccak256, B256, U256};
@@ -134,7 +138,7 @@ where
         actions_tx: Sender<PrewarmTaskEvent<N::Receipt>>,
         state_root_hint_stream: Option<StateRootHintStream>,
     ) where
-        Tx: ExecutableTxFor<Evm> + Send + 'static,
+        Tx: ExecutableTxFor<Evm> + RecoveredTx<N::SignedTx> + Clone + Send + 'static,
     {
         let executor = self.executor.clone();
         let ctx = self.ctx.clone();
@@ -158,6 +162,9 @@ where
                     pool.init::<PrewarmEvmState<Evm>>(|_| ctx.evm_for_ctx());
                 });
 
+                let mut heavy_tx_sender: Option<mpsc::Sender<(usize, Tx)>> = None;
+                let mut heavy_dispatched = 0usize;
+
                 while let Ok((index, tx)) = pending.recv() {
                     if ctx.should_stop() {
                         trace!(
@@ -173,6 +180,30 @@ where
                     }
 
                     tx_count += 1;
+                    if heavy_dispatched < HEAVY_MAX_TXS &&
+                        ctx.saved_cache.is_some() &&
+                        ctx.heavy_prewarm_pool.is_some() &&
+                        tx.tx().gas_limit() >= HEAVY_TX_GAS
+                    {
+                        heavy_dispatched += 1;
+                        let sender = heavy_tx_sender.get_or_insert_with(|| {
+                            let (htx, hrx) = mpsc::channel();
+                            let parent_span = Span::current();
+                            s.spawn(move |_| {
+                                let _enter = debug_span!(
+                                    target: "engine::tree::payload_processor::prewarm",
+                                    parent: parent_span,
+                                    "prewarm_heavy_txs",
+                                )
+                                .entered();
+                                heavy_prewarm::prewarm_heavy_txs(ctx, hrx, state_root_hint_stream);
+                            });
+                            htx
+                        });
+                        let _ = sender.send((index, tx));
+                        continue;
+                    }
+
                     let parent_span = Span::current();
                     s.spawn(move |_| {
                         let _enter = trace_span!(
@@ -185,6 +216,10 @@ where
                         Self::transact_worker(ctx, index, tx, state_root_hint_stream);
                     });
                 }
+
+                // Close the heavy-tx channel so the coordinator exits as soon as active batches
+                // finish or termination fires.
+                drop(heavy_tx_sender);
 
                 // Send withdrawal prefetch targets after all transactions dispatched
                 if let Some(state_root_hint_stream) = state_root_hint_stream &&
@@ -208,7 +243,7 @@ where
     ///
     /// Lazily initialises per-thread [`PrewarmEvmState`] via
     /// [`get_or_init`](reth_tasks::pool::Worker::get_or_init) on first access.
-    fn transact_worker<Tx>(
+    pub(super) fn transact_worker<Tx>(
         ctx: &PrewarmContext<N, P, Evm>,
         index: usize,
         tx: Tx,
@@ -458,7 +493,7 @@ where
     )]
     pub fn run<Tx>(self, mode: PrewarmMode<Tx>, actions_tx: Sender<PrewarmTaskEvent<N::Receipt>>)
     where
-        Tx: ExecutableTxFor<Evm> + Send + 'static,
+        Tx: ExecutableTxFor<Evm> + RecoveredTx<N::SignedTx> + Clone + Send + 'static,
     {
         // Spawn execution tasks based on mode. The state-root capabilities arrive inside the
         // mode and move into the spawned producers, so they die with the producers instead of
@@ -537,6 +572,8 @@ where
     /// Dedicated blocking pool for warming the BAL read-set. `Some` only on the BAL parallel
     /// execution path; the pool is owned by the [`PayloadProcessor`](super::PayloadProcessor).
     pub(crate) bal_prewarm_pool: Option<Arc<BalPrewarmPool>>,
+    /// Dedicated 32-thread blocking pool for parallel heavy-transaction prewarming.
+    pub(crate) heavy_prewarm_pool: Option<Arc<BalPrewarmPool>>,
     /// The metrics for the prewarm task.
     pub metrics: PrewarmMetrics,
     /// Metrics for the execution cache.

@@ -42,6 +42,7 @@ use tracing::{debug, instrument, trace, warn, Span};
 
 pub mod bal;
 pub(crate) mod bal_prewarm_pool;
+pub(crate) mod heavy_prewarm;
 pub mod prewarm;
 pub mod receipt_root_task;
 
@@ -110,6 +111,9 @@ where
     /// Dedicated blocking pool for warming the BAL read-set, created lazily on the first BAL block
     /// (see [`Self::bal_prewarm_pool`]). Its threads exit when the processor is dropped.
     bal_prewarm_pool: OnceLock<Arc<bal_prewarm_pool::BalPrewarmPool>>,
+    /// Dedicated 32-thread blocking pool for parallel heavy-transaction prewarming
+    /// (see [`Self::heavy_prewarm_pool`]). Created lazily on first transaction-prewarm block.
+    heavy_prewarm_pool: OnceLock<Arc<bal_prewarm_pool::BalPrewarmPool>>,
 }
 
 impl<Evm> PayloadProcessor<Evm>
@@ -139,6 +143,7 @@ where
             disable_bal_parallel_state_root: config.disable_bal_parallel_state_root(),
             disable_bal_batch_io: config.disable_bal_batch_io(),
             bal_prewarm_pool: OnceLock::new(),
+            heavy_prewarm_pool: OnceLock::new(),
         }
     }
 
@@ -148,6 +153,15 @@ where
         self.bal_prewarm_pool
             .get_or_init(|| {
                 bal_prewarm_pool::BalPrewarmPool::new(bal_prewarm_pool::DEFAULT_BAL_PREWARM_THREADS)
+            })
+            .clone()
+    }
+
+    /// Returns the 32-thread pool for parallel heavy-transaction prewarming.
+    fn heavy_prewarm_pool(&self) -> Arc<bal_prewarm_pool::BalPrewarmPool> {
+        self.heavy_prewarm_pool
+            .get_or_init(|| {
+                bal_prewarm_pool::BalPrewarmPool::new(bal_prewarm_pool::HEAVY_PREWARM_THREADS)
             })
             .clone()
     }
@@ -338,7 +352,14 @@ where
     fn spawn_caching_with<P>(
         &self,
         env: ExecutionEnv<Evm>,
-        transactions: mpsc::Receiver<(usize, impl ExecutableTxFor<Evm> + Clone + Send + 'static)>,
+        transactions: mpsc::Receiver<(
+            usize,
+            impl ExecutableTxFor<Evm>
+                + reth_evm::RecoveredTx<<Evm::Primitives as NodePrimitives>::SignedTx>
+                + Clone
+                + Send
+                + 'static,
+        )>,
         provider_builder: StateProviderBuilder<Evm::Primitives, P>,
         hint_stream: Option<StateRootHintStream>,
         hashed_update_stream: Option<StateRootUpdateStream>,
@@ -369,6 +390,7 @@ where
         };
         let saved_cache = self.disable_state_cache.not().then(|| self.cache_for(env.parent_hash));
 
+        let use_heavy_pool = matches!(mode, PrewarmMode::Transactions { .. }) && saved_cache.is_some();
         let executed_tx_index = Arc::new(AtomicUsize::new(0));
         // configure prewarming
         let prewarm_ctx = PrewarmContext {
@@ -377,6 +399,7 @@ where
             saved_cache: saved_cache.clone(),
             provider: provider_builder,
             bal_prewarm_pool: parallel_bal_execution.then(|| self.bal_prewarm_pool()),
+            heavy_prewarm_pool: use_heavy_pool.then(|| self.heavy_prewarm_pool()),
             metrics: PrewarmMetrics::default(),
             cache_metrics: self.cache_metrics.clone(),
             cache_state_metrics: self.cache_state_metrics.clone(),
