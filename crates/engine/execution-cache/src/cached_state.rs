@@ -1224,6 +1224,28 @@ impl ExecutionCache {
         self.0.account_cache.insert(address, account);
     }
 
+    /// Reads an account from the cache without touching the underlying database.
+    ///
+    /// Returns `None` on a cache miss, `Some(None)` if the account is cached as absent,
+    /// and `Some(Some(account))` if present.
+    pub fn get_account(&self, address: &Address) -> Option<Option<Account>> {
+        self.0.account_cache.get(address)
+    }
+
+    /// Reads a storage slot from the cache without touching the underlying database.
+    ///
+    /// Returns `None` on a cache miss.
+    pub fn get_storage(&self, address: Address, key: StorageKey) -> Option<StorageValue> {
+        self.0.storage_cache.get(&(address, key))
+    }
+
+    /// Reads contract bytecode from the cache without touching the underlying database.
+    ///
+    /// Returns `None` on a cache miss.
+    pub fn get_code(&self, hash: &B256) -> Option<Option<Bytecode>> {
+        self.0.code_cache.get(hash)
+    }
+
     /// Inserts the post-execution state changes into the cache.
     ///
     /// This method is called after transaction execution to update the cache with
